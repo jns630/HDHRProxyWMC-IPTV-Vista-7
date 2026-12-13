@@ -127,6 +127,35 @@ def _needs_pluto_headers(source_url: str) -> bool:
     return "pluto.tv" in host or "jmp2.uk" in host
 
 
+def _strip_reconnect_at_eof(args: List[str]) -> List[str]:
+    stripped: List[str] = []
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "-reconnect_at_eof":
+            skip_next = True
+            continue
+        stripped.append(token)
+    return stripped
+
+
+_JIOTV_MPD_PATH_RE = re.compile(r"(/live)/mpd/([^/]+?)(?:\.mpd)?/?$", re.IGNORECASE)
+
+
+def normalize_jiotv_url(source_url: str) -> str:
+    if not source_url:
+        return source_url
+    parsed = urllib.parse.urlparse(source_url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return source_url
+    new_path, count = _JIOTV_MPD_PATH_RE.subn(r"\1/\2.m3u8", parsed.path)
+    if not count:
+        return source_url
+    return urllib.parse.urlunparse(parsed._replace(path=new_path))
+
+
 def _is_hls_like_source(source_url: str) -> bool:
     parsed = urllib.parse.urlparse(source_url or "")
     scheme = parsed.scheme.lower()
@@ -162,6 +191,7 @@ def _vista_profile_bitrate(bitrate: str) -> str:
 
 
 def _resolve_hls_source_url(source_url: str) -> str:
+    source_url = normalize_jiotv_url(source_url)
     parsed = urllib.parse.urlparse(source_url or "")
     if parsed.scheme.lower() not in ("http", "https"):
         return source_url
@@ -341,7 +371,7 @@ def ffmpeg_transcode_stream(
     hw_accel: str = "auto",
     hw_decode: str = "off",
 ):
-    source_url = _resolve_hls_source_url(source_url)
+    source_url = _resolve_hls_source_url(normalize_jiotv_url(source_url))
 
     if _is_transport_stream_source(source_url) and _is_network_media_source(source_url):
         yield from direct_stream(source_url)
@@ -364,7 +394,10 @@ def ffmpeg_transcode_stream(
         "-probesize", FFMPEG_COPY_PROBE_BYTES,
         "-protocol_whitelist", "file,http,https,tcp,tls,crypto,udp,rtp",
     ]
-    cmd.extend(_ffmpeg_reconnect_args(ffmpeg_path))
+    reconnect_args = _ffmpeg_reconnect_args(ffmpeg_path)
+    if use_hls_profile:
+        reconnect_args = _strip_reconnect_at_eof(reconnect_args)
+    cmd.extend(reconnect_args)
     cmd.extend([
         "-rw_timeout", "15000000",
         "-thread_queue_size", "1024",
@@ -499,7 +532,7 @@ class StreamSession:
             logger.warning("Channel %s not found in map", self.channel_id)
             return
 
-        source_url = ch.url
+        source_url = normalize_jiotv_url(ch.url)
         logger.info(
             "Starting %s for channel %s: %s",
             "transcode" if self.ffmpeg_enabled else "direct stream",
