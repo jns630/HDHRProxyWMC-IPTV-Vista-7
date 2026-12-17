@@ -331,13 +331,20 @@ def build_lineup(
         )
         fixed_programs_per_physical = None
     if fixed_programs_per_physical:
+        physical_pool = list(range(first_physical, last_physical + 1))
         physicals_used = _physical_channels_used_for_lineup_size(len(channels), fixed_programs_per_physical)
         max_programs_per_physical = fixed_programs_per_physical
         layout_mode = "fixed"
     else:
-        physicals_used = min(len(channels), physical_count) if channels else 0
-        max_programs_per_physical = _max_programs_per_physical_for_lineup_size(
-            len(channels), last_physical, first_physical
+        physical_pool = (
+            list(range(first_physical, last_physical + 1))
+            if plan.is_dvbt
+            else _atsc_physical_channel_pool(first_physical, last_physical, len(channels))
+        )
+        effective_count = len(physical_pool)
+        physicals_used = min(len(channels), effective_count) if channels else 0
+        max_programs_per_physical = (
+            ((len(channels) + effective_count - 1) // effective_count) if channels else 1
         )
         layout_mode = "spread"
     logger.info(
@@ -356,12 +363,18 @@ def build_lineup(
                 i, fixed_programs_per_physical, last_physical, first_physical
             )
             virtual_minor = _virtual_minor_for_index(i, fixed_programs_per_physical)
+            virtual_major = _virtual_major_for_physical_channel(physical_channel, first_physical)
+        elif len(physical_pool) > physical_count:
+            physical_channel, virtual_minor, pool_offset = _virtual_rf_assignment_from_pool(
+                i, len(channels), physical_pool
+            )
+            virtual_major = VIRTUAL_FIRST_MAJOR_CHANNEL + pool_offset
         else:
             physical_channel, virtual_minor = _virtual_rf_assignment_for_index(
                 i, len(channels), last_physical, first_physical
             )
+            virtual_major = _virtual_major_for_physical_channel(physical_channel, first_physical)
         program_number = VIRTUAL_FIRST_PROGRAM_NUMBER + virtual_minor - 1
-        virtual_major = _virtual_major_for_physical_channel(physical_channel, first_physical)
         guide_number = ch.tvg_chno or mapping.get(ch.name, "") or f"{virtual_major}.{virtual_minor}"
         frequency = plan.frequency_for_physical_channel(physical_channel)
         low_freq = plan.low_frequency_for_physical_channel(physical_channel)
@@ -457,6 +470,51 @@ def _max_programs_per_physical_for_lineup_size(
     if channel_count <= 0:
         return 1
     return (channel_count + physical_count - 1) // physical_count
+
+
+def _atsc_physical_channel_pool(
+    first_physical_channel: int,
+    max_physical_channel: int,
+    channel_count: int,
+) -> List[int]:
+    base = list(range(first_physical_channel, max_physical_channel + 1))
+    if channel_count <= len(base) * VIRTUAL_PROGRAMS_PER_PHYSICAL_CHANNEL:
+        return base
+    # Expand past 736 channels using UHF 60-69 and VHF 2-13 so subchannels per
+    # physical RF stay <= 16 during ATSC channel scans.
+    pool: List[int] = []
+    seen = set()
+    for physical in base + list(range(max_physical_channel + 1, 70)) + list(range(2, first_physical_channel)):
+        if 2 <= physical <= 69 and physical not in seen:
+            seen.add(physical)
+            pool.append(physical)
+    return pool
+
+
+def _virtual_rf_assignment_from_pool(
+    index: int,
+    channel_count: int,
+    physical_pool: List[int],
+) -> Tuple[int, int, int]:
+    physical_count = max(1, len(physical_pool))
+    zero_based = max(index, 1) - 1
+    if channel_count <= physical_count:
+        offset = min(zero_based, physical_count - 1)
+        return physical_pool[offset], 1, offset
+
+    base_per_physical = channel_count // physical_count
+    extra_physicals = channel_count % physical_count
+    larger_group_size = base_per_physical + 1
+    larger_group_channels = larger_group_size * extra_physicals
+
+    if zero_based < larger_group_channels:
+        physical_offset = zero_based // larger_group_size
+        slot = zero_based % larger_group_size
+    else:
+        tail_zero = zero_based - larger_group_channels
+        physical_offset = extra_physicals + (tail_zero // base_per_physical)
+        slot = tail_zero % base_per_physical
+    return physical_pool[physical_offset], slot + 1, physical_offset
 
 
 def _virtual_rf_assignment_for_index(

@@ -79,7 +79,18 @@ def _filter_xmltv(raw_xml: str, channel_map: Dict[str, M3UChannel]) -> Tuple[str
         logger.warning("Unable to parse XMLTV guide; serving raw XML only: %s", exc)
         return raw_xml, set()
 
-    matched_ids = _resolve_xmltv_channel_ids(root, channel_map)
+    display_name_map = _build_display_name_map(root)
+    xml_ids = {channel.attrib.get("id", "").strip() for channel in root.findall("channel")}
+    guide_by_xmltv_id: Dict[str, List[Tuple[str, M3UChannel]]] = {}
+    unmatched_channels: List[Tuple[str, M3UChannel]] = []
+    for guide_number, channel in channel_map.items():
+        xmltv_id = _pick_xmltv_channel_id(channel, xml_ids, display_name_map)
+        if xmltv_id:
+            guide_by_xmltv_id.setdefault(xmltv_id, []).append((guide_number, channel))
+        else:
+            unmatched_channels.append((guide_number, channel))
+
+    matched_ids = set(guide_by_xmltv_id.keys())
     if not matched_ids:
         if not wanted_ids:
             logger.info("XMLTV guide loaded without filtering because no channels expose tvg-id values.")
@@ -88,12 +99,50 @@ def _filter_xmltv(raw_xml: str, channel_map: Dict[str, M3UChannel]) -> Tuple[str
         return raw_xml, set()
 
     filtered_root = ET.Element(root.tag, root.attrib)
+    emitted_channel_ids: Set[str] = set()
+    programme_nodes: List[ET.Element] = []
     for child in list(root):
         tag = _local_name(child.tag)
-        if tag == "channel" and child.attrib.get("id", "").strip() in matched_ids:
-            filtered_root.append(copy.deepcopy(child))
+        if tag == "channel":
+            xmltv_id = child.attrib.get("id", "").strip()
+            if xmltv_id in matched_ids:
+                copied = copy.deepcopy(child)
+                existing_lcns = {
+                    (node.text or "").strip()
+                    for node in list(copied)
+                    if _local_name(node.tag) == "lcn"
+                }
+                has_icon = any(_local_name(node.tag) == "icon" for node in list(copied))
+                for guide_number, ch in guide_by_xmltv_id.get(xmltv_id, ()):
+                    if guide_number not in existing_lcns:
+                        lcn_el = ET.SubElement(copied, "lcn")
+                        lcn_el.text = guide_number
+                        existing_lcns.add(guide_number)
+                    if not has_icon and getattr(ch, "tvg_logo", ""):
+                        ET.SubElement(copied, "icon", {"src": ch.tvg_logo})
+                        has_icon = True
+                filtered_root.append(copied)
+                emitted_channel_ids.add(xmltv_id)
         elif tag == "programme" and child.attrib.get("channel", "").strip() in matched_ids:
-            filtered_root.append(copy.deepcopy(child))
+            programme_nodes.append(copy.deepcopy(child))
+
+    for guide_number, ch in unmatched_channels:
+        stub_id = (getattr(ch, "tvg_id", "") or "").strip() or guide_number
+        if stub_id in emitted_channel_ids:
+            stub_id = guide_number
+        if stub_id in emitted_channel_ids:
+            continue
+        emitted_channel_ids.add(stub_id)
+        stub = ET.SubElement(filtered_root, "channel", {"id": stub_id})
+        display_name = ET.SubElement(stub, "display-name")
+        display_name.text = (getattr(ch, "name", "") or "").strip() or guide_number
+        lcn_el = ET.SubElement(stub, "lcn")
+        lcn_el.text = guide_number
+        if getattr(ch, "tvg_logo", ""):
+            ET.SubElement(stub, "icon", {"src": ch.tvg_logo})
+
+    for prog in programme_nodes:
+        filtered_root.append(prog)
 
     filtered_xml = ET.tostring(filtered_root, encoding="unicode")
     if not filtered_xml.lstrip().startswith("<?xml"):

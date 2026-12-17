@@ -127,5 +127,86 @@ class FfmpegReconnectCompatibilityTests(unittest.TestCase):
             )
 
 
+class DiscoveryPsipAndTlvTests(unittest.TestCase):
+    def test_discover_reply_urls_have_no_null_terminator(self):
+        from hdhr_proxy.discovery import (
+            HDHR_TAG_BASE_URL,
+            HDHR_TAG_DEVICE_AUTH_STR,
+            HDHR_TAG_LINEUP_URL,
+            HDHR_TYPE_DISCOVER_REQ,
+            HDHR_TYPE_DISCOVER_RPY,
+            _encode_tlv,
+            _encode_u32_tlv,
+            _parse_frame,
+            _seal_frame,
+        )
+
+        server = DiscoveryServer(
+            device_id="104ABCDE",
+            base_url="http://127.0.0.1:5004",
+            tuner_count=2,
+        )
+        req_payload = _encode_u32_tlv(0x01, 0xFFFFFFFF) + _encode_tlv(0x02, b"\xff\xff\xff\xff")
+        req_packet = _seal_frame(HDHR_TYPE_DISCOVER_REQ, req_payload)
+        fake_sock = mock.Mock()
+
+        server._handle_hdhr_legacy_request(fake_sock, req_packet, ("127.0.0.1", 65001))
+
+        fake_sock.sendto.assert_called_once()
+        reply_bytes, _ = fake_sock.sendto.call_args[0]
+        frame_type, tags = _parse_frame(reply_bytes)
+        self.assertEqual(frame_type, HDHR_TYPE_DISCOVER_RPY)
+        self.assertEqual(tags[HDHR_TAG_DEVICE_AUTH_STR][0], b"virtual")
+        self.assertEqual(tags[HDHR_TAG_BASE_URL][0], b"http://127.0.0.1:5004")
+        self.assertEqual(tags[HDHR_TAG_LINEUP_URL][0], b"http://127.0.0.1:5004/lineup.json")
+
+    def test_make_tvct_sections_fit_single_ts_packet_and_sender_pads_to_1316_bytes(self):
+        channels = []
+        for idx in range(1, 17):
+            ch = M3UChannel()
+            ch.name = f"Chan {idx}"
+            ch.url = f"http://127.0.0.1:1/{idx}.ts"
+            channels.append(ch)
+        lineup, channel_map = build_lineup(
+            channels, base_url="http://127.0.0.1:5004", programs_per_physical=16
+        )
+        server = DiscoveryServer(
+            device_id="104ABCDE",
+            base_url="http://127.0.0.1:5004",
+            tuner_count=1,
+            lineup=lineup,
+            channel_map=channel_map,
+            ffmpeg_path="missing-ffmpeg",
+        )
+        rf_group = server._rf_group_for_physical(server._rf_channels[0])
+        self.assertEqual(len(rf_group), 16)
+        sections = server._make_tvct_sections(rf_group)
+        self.assertGreater(len(sections), 1)
+        for sec in sections:
+            self.assertLessEqual(len(sec), 183)
+
+        # Confirm _psip_sender pads every trailing datagram to 7 * 188 = 1316 bytes.
+        sent_packets = []
+        stop_event = threading.Event()
+
+        class RecordingSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def sendto(self, data, addr):
+                sent_packets.append(data)
+                stop_event.set()
+
+        with mock.patch("hdhr_proxy.discovery.socket.socket", return_value=RecordingSock()):
+            server._psip_sender("udp://127.0.0.1:50000", server._rf_channels[0], stop_event)
+
+        self.assertGreater(len(sent_packets), 0)
+        for pkt in sent_packets:
+            self.assertEqual(len(pkt), 1316)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -297,6 +297,17 @@ class LineupTests(unittest.TestCase):
         self.assertGreater(item["Frequency"], 0)
         self.assertIn("tsid=0x", item["ProgramTable"])
 
+    def test_large_atsc_lineup_expands_rf_pool_within_16_subchannels(self):
+        from collections import Counter
+
+        lineup, _ = build_lineup(self._channels(1052), base_url="http://127.0.0.1:5004")
+        self.assertEqual(len(lineup), 1052)
+        rf_counts = Counter(item["PhysicalChannel"] for item in lineup)
+        self.assertEqual(len(rf_counts), 68)
+        self.assertLessEqual(max(rf_counts.values()), 16)
+        self.assertTrue(all(item["VirtualMajor"] >= 2 for item in lineup))
+        self.assertEqual(len({item["GuideNumber"] for item in lineup}), 1052)
+
     def test_duplicate_guide_numbers_keep_later_stream_source(self):
         channels = self._channels(2)
         channels[0].tvg_chno = "5.1"
@@ -326,12 +337,33 @@ class XMLTVTests(unittest.TestCase):
         return channel_map
 
     def test_filters_to_matching_ids(self):
+        import xml.etree.ElementTree as ET
+
         channel_map = self._channel_map({"2.1": ("Channel One", "ch1")})
         filtered, ids = _filter_xmltv(SAMPLE_XMLTV, channel_map)
         self.assertEqual(ids, {"ch1"})
         self.assertIn('id="ch1"', filtered)
         self.assertIn("Movie One", filtered)
         self.assertNotIn("News One", filtered)
+        root = ET.fromstring(filtered)
+        ch = root.find("./channel[@id='ch1']")
+        self.assertIsNotNone(ch)
+        self.assertEqual([node.text for node in ch.findall("lcn")], ["2.1"])
+
+    def test_filter_adds_stubs_for_unmatched_channels_when_any_match(self):
+        import xml.etree.ElementTree as ET
+
+        channel_map = self._channel_map({
+            "2.1": ("Channel One", "ch1"),
+            "3.1": ("Unmatched Channel", "missing"),
+        })
+        filtered, ids = _filter_xmltv(SAMPLE_XMLTV, channel_map)
+        self.assertEqual(ids, {"ch1"})
+        root = ET.fromstring(filtered)
+        stub = root.find("./channel[@id='missing']")
+        self.assertIsNotNone(stub)
+        self.assertEqual(stub.findtext("lcn"), "3.1")
+        self.assertEqual(stub.findtext("display-name"), "Unmatched Channel")
 
     def test_matches_by_display_name_when_tvg_id_is_missing(self):
         channel_map = self._channel_map({"2.1": ("Channel One", "")})

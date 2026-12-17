@@ -27,6 +27,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from .hardware import hw_decode_args, hw_encoder_args, select_hw_encoder
 from .m3u_parser import M3UParser
 from .probe import is_wmc_compatible_h264, probe_stream, resolve_ffprobe_path
+from .streamer import _is_hls_like_source, _strip_reconnect_at_eof, normalize_jiotv_url
 from .tuner_types import (
     ATSC_FREQUENCIES,
     ATSC_PROGRAM_NUMBER,
@@ -594,9 +595,9 @@ class DiscoveryServer:
             _encode_u32_tlv(HDHR_TAG_DEVICE_TYPE, HDHR_DEVICE_TYPE_TUNER),
             _encode_u32_tlv(HDHR_TAG_DEVICE_ID, device_id),
             _encode_tlv(HDHR_TAG_TUNER_COUNT, bytes([max(0, min(self.tuner_count, 255))])),
-            _encode_string_tlv(HDHR_TAG_DEVICE_AUTH_STR, "virtual"),
-            _encode_string_tlv(HDHR_TAG_BASE_URL, self.base_url),
-            _encode_string_tlv(HDHR_TAG_LINEUP_URL, f"{self.base_url}/lineup.json"),
+            _encode_tlv(HDHR_TAG_DEVICE_AUTH_STR, b"virtual"),
+            _encode_tlv(HDHR_TAG_BASE_URL, self.base_url.encode("utf-8")),
+            _encode_tlv(HDHR_TAG_LINEUP_URL, f"{self.base_url}/lineup.json".encode("utf-8")),
         ])
         resp = _seal_frame(HDHR_TYPE_DISCOVER_RPY, payload)
 
@@ -1659,6 +1660,7 @@ class DiscoveryServer:
         handler.wfile.write(body)
 
     def _prepare_ffmpeg_input_source(self, source_url: str) -> Tuple[str, Optional[str]]:
+        source_url = normalize_jiotv_url(source_url)
         stable_source = self._stable_channel_source_url(source_url)
         if stable_source:
             return stable_source, None
@@ -2735,7 +2737,11 @@ class DiscoveryServer:
                     for _ in range(repeats):
                         ts_packets = self._packetize_atsc_psip_sections(psip_sections, continuity_by_pid)
                         for offset in range(0, len(ts_packets), 7):
-                            payload = b"".join(ts_packets[offset:offset + 7])
+                            chunk = ts_packets[offset:offset + 7]
+                            if len(chunk) < 7:
+                                null_packet = b"\x47\x1f\xff\x10" + (b"\xff" * 184)
+                                chunk = list(chunk) + ([null_packet] * (7 - len(chunk)))
+                            payload = b"".join(chunk)
                             datagram = self._wrap_rtp_mpegts(payload, sequence, timestamp, ssrc) if is_rtp else payload
                             sock.sendto(datagram, addr)
                             sequence = (sequence + 1) & 0xFFFF
@@ -2901,7 +2907,7 @@ class DiscoveryServer:
         return 0x02
 
     def _make_tvct_sections(self, rf_group: List[Dict]) -> List[bytes]:
-        max_channels_per_section = 80
+        max_channels_per_section = 3
         chunks = [
             rf_group[offset:offset + max_channels_per_section]
             for offset in range(0, len(rf_group), max_channels_per_section)
@@ -3122,6 +3128,8 @@ class DiscoveryServer:
         if self._is_network_media_source(source_url):
             input_args.extend(["-rw_timeout", "15000000"])
             reconnect_args = self._ffmpeg_reconnect_args(self.ffmpeg_path)
+            if _is_hls_like_source(source_url):
+                reconnect_args = _strip_reconnect_at_eof(reconnect_args)
             input_args.extend(reconnect_args)
             input_args.extend(["-user_agent", "VLC/3.0.20 LibVLC/3.0.20"])
             parsed = urllib.parse.urlparse(source_url or "")

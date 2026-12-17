@@ -9,7 +9,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from typing import Callable, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .streamer import StreamSession
@@ -85,15 +85,15 @@ class HDHRRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        query = parse_qs(parsed.query)
+        path = unquote(parsed.path).rstrip("\x00/") or "/"
+        query = parse_qs(parsed.query, keep_blank_values=True)
 
         logger.debug("HTTP GET %s", path)
 
         handlers = {
             "/discover.json": self._handle_discover_json,
             "/lineup.json": self._handle_lineup_json,
-            "/lineup.xml": self._handle_lineup_xml,
+            "/lineup.xml": lambda: self._handle_lineup_xml(query),
             "/lineup.m3u": self._handle_lineup_m3u,
             "/xmltv.xml": self._handle_xmltv_xml,
             "/epg.xml": self._handle_xmltv_xml,
@@ -156,12 +156,25 @@ class HDHRRequestHandler(BaseHTTPRequestHandler):
     def _handle_lineup_json(self):
         self._send_json(json.dumps(self.lineup, indent=2))
 
-    def _handle_lineup_xml(self):
+    def _handle_lineup_xml(self, query: Optional[Dict[str, List[str]]] = None):
+        include_tuning = "tuning" in (query or {})
         rows = ['<?xml version="1.0" encoding="UTF-8"?>', "<Lineup>"]
         for item in self.lineup:
             rows.append("  <Program>")
-            for key in ("GuideNumber", "GuideName", "URL"):
-                value = xml.sax.saxutils.escape(str(item.get(key, "")))
+            fields = [("GuideNumber", item.get("GuideNumber", "")), ("GuideName", item.get("GuideName", ""))]
+            if include_tuning:
+                physical = int(item.get("PhysicalChannel") or 0)
+                fields.extend([
+                    ("Modulation", item.get("Modulation", "")),
+                    ("Frequency", item.get("Frequency", "")),
+                    ("TransportStreamID", f"0x{physical:04X}" if physical else ""),
+                    ("ProgramNumber", item.get("ProgramNumber", "")),
+                ])
+            fields.append(("URL", item.get("URL", "")))
+            for key, raw_value in fields:
+                if raw_value == "" and include_tuning and key in ("Modulation", "Frequency", "TransportStreamID", "ProgramNumber"):
+                    continue
+                value = xml.sax.saxutils.escape(str(raw_value))
                 rows.append(f"    <{key}>{value}</{key}>")
             rows.append("  </Program>")
         rows.append("</Lineup>")

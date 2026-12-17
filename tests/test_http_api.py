@@ -218,6 +218,22 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(len(logos), 3)
         self.assertIn(_logo_image_id("http://example.com/logo1.png"), logos)
 
+    def test_null_byte_in_path_is_stripped(self):
+        body = self._get("/lineup.json%00").read().decode("utf-8")
+        lineup = json.loads(body)
+        self.assertEqual(len(lineup), 3)
+        self.assertEqual(lineup[0]["GuideNumber"], "2.1")
+
+    def test_lineup_xml_with_tuning_includes_modulation_and_tsid(self):
+        body = self._get("/lineup.xml?tuning").read().decode("utf-8")
+        root = ET.fromstring(body)
+        first = root.find("./Program")
+        self.assertIsNotNone(first)
+        self.assertEqual(first.findtext("Modulation"), "8vsb")
+        self.assertTrue(int(first.findtext("Frequency") or 0) > 0)
+        self.assertEqual(first.findtext("TransportStreamID"), "0x000E")
+        self.assertEqual(first.findtext("ProgramNumber"), "3")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -224,6 +224,40 @@ class DiscoveryHelperTests(unittest.TestCase):
         self.assertIn("-reconnect", cmd)
         self.assertIn("pipe:1", cmd)
 
+    def test_hls_commands_omit_reconnect_at_eof(self):
+        server = DiscoveryServer(
+            device_id="104ABCDE",
+            base_url="http://127.0.0.1:5004",
+            tuner_count=1,
+        )
+        reconnect_flags = [
+            "-reconnect_at_eof", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "2",
+        ]
+        with mock.patch.object(server, "_ffmpeg_reconnect_args", return_value=reconnect_flags), \
+                mock.patch.object(server, "_http_persistent_args", return_value=[]):
+            hls_cmd = server._build_udp_ffmpeg_cmd("http://127.0.0.1:5001/live/144.m3u8")
+            ts_cmd = server._build_udp_ffmpeg_cmd("http://127.0.0.1:5001/live/144.ts")
+
+        self.assertNotIn("-reconnect_at_eof", hls_cmd)
+        self.assertIn("-reconnect_streamed", hls_cmd)
+        self.assertIn("-reconnect_at_eof", ts_cmd)
+
+    def test_normalize_jiotv_mpd_url_rewrites_to_hls(self):
+        self.assertEqual(
+            streamer.normalize_jiotv_url("http://127.0.0.1:5001/live/mpd/144"),
+            "http://127.0.0.1:5001/live/144.m3u8",
+        )
+        self.assertEqual(
+            streamer.normalize_jiotv_url("http://127.0.0.1:5001/live/mpd/144.mpd?token=abc"),
+            "http://127.0.0.1:5001/live/144.m3u8?token=abc",
+        )
+        self.assertEqual(
+            streamer.normalize_jiotv_url("http://example.com/stream/live.ts"),
+            "http://example.com/stream/live.ts",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
